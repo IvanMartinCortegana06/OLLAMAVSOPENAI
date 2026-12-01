@@ -22,7 +22,6 @@ export const ENDPOINTS = {
     models: `${MISTRAL_URL}/models`,
   },
   api: {
-    ollama: "/api/ollama",
     openai: "/api/openai",
     mistral: "/api/mistral",
   },

@@ -1,11 +1,8 @@
 "use client"
 
 import { useEffect, useRef, useState } from "react"
-import { ENDPOINTS, OLLAMA_MODEL } from "@/lib/endpoints"
-import { ABASCAL_PROMPT } from "@/lib/personality"
+import { streamReply, type Message, type Provider } from "@/lib/stream-reply"
 
-type Message = { role: "user" | "assistant"; content: string }
-type Provider = "ollama" | "openai" | "mistral"
 type Debater = "ollama" | "openai"
 type Mode = Provider | "debate"
 type Turn = { speaker: Debater; content: string }
@@ -23,35 +20,19 @@ const OTHER: Record<Debater, Debater> = { ollama: "openai", openai: "ollama" }
 const CARD_SHADOW = "shadow-[6px_6px_12px_#a3b1c6,-6px_-6px_12px_#ffffff]"
 const BUTTON = `rounded-xl px-4 py-2 text-sm font-medium text-gray-700 ${CARD_SHADOW} active:shadow-[inset_4px_4px_8px_#a3b1c6,inset_-4px_-4px_8px_#ffffff]`
 
-// Ollama is called from the browser so it reaches the visitor's own localhost, not Vercel's
-async function askOllama(messages: Message[]) {
+// Streams the reply, calling onText with the text so far; errors become the reply text
+async function ask(provider: Provider, messages: Message[], onText: (text: string) => void) {
+  let text = ""
   try {
-    const res = await fetch(ENDPOINTS.ollama.chat, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: OLLAMA_MODEL,
-        messages: [{ role: "system", content: ABASCAL_PROMPT }, ...messages],
-        stream: false,
-      }),
-    })
-    if (!res.ok) return `Error: ${await res.text()}`
-    const data = await res.json()
-    return (data.message.content as string).trim()
-  } catch {
-    return "Error: no se pudo conectar con Ollama en http://localhost:11434 (¿está arrancado con OLLAMA_ORIGINS configurado?)"
+    for await (const chunk of streamReply(provider, messages)) {
+      text += chunk
+      onText(text)
+    }
+  } catch (err) {
+    text = `Error: ${err instanceof Error ? err.message : String(err)}`
+    onText(text)
   }
-}
-
-async function ask(provider: Provider, messages: Message[]) {
-  if (provider === "ollama") return askOllama(messages)
-  const res = await fetch(ENDPOINTS.api[provider], {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ messages }),
-  })
-  const data = await res.json()
-  return res.ok ? (data.message.content as string).trim() : `Error: ${data.error}`
+  return text.trim()
 }
 
 // Each speaker sees its own turns as "assistant" and the rival's as "user"
@@ -101,7 +82,7 @@ export default function Page() {
     setMessages(next)
     setLoading(true)
     try {
-      const content = await ask(mode, next)
+      const content = await ask(mode, next, (text) => setMessages([...next, { role: "assistant", content: text }]))
       setMessages([...next, { role: "assistant", content }])
     } finally {
       setLoading(false)
@@ -111,7 +92,9 @@ export default function Page() {
   async function generate(speaker: Debater, debateTopic: string, history: Turn[]) {
     setLoading(true)
     try {
-      const content = await ask(speaker, debateHistory(speaker, debateTopic, history))
+      const content = await ask(speaker, debateHistory(speaker, debateTopic, history), (text) =>
+        setPending({ speaker, content: text })
+      )
       setPending({ speaker, content })
     } finally {
       setLoading(false)
@@ -204,7 +187,7 @@ export default function Page() {
                     {NAMES[pending.speaker]} · pendiente de aprobación
                   </div>
                   <div className="whitespace-pre-wrap">{pending.content}</div>
-                  <div className="flex gap-2">
+                  <div className={`flex gap-2 ${loading ? "hidden" : ""}`}>
                     <button type="button" onClick={approve} className={BUTTON}>
                       Enviar a {NAMES[OTHER[pending.speaker]]}
                     </button>
@@ -217,7 +200,7 @@ export default function Page() {
             </>
           )}
 
-          {loading && (
+          {loading && !pending && messages.at(-1)?.role !== "assistant" && (
             <div className="self-start px-4 py-3 text-gray-400">
               {mode === "debate" ? `${NAMES[(turns.length % 2 ? "openai" : "ollama")]} está pensando...` : "Pensando..."}
             </div>
