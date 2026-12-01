@@ -1,7 +1,8 @@
 "use client"
 
 import { useEffect, useRef, useState } from "react"
-import { ENDPOINTS } from "@/lib/endpoints"
+import { ENDPOINTS, OLLAMA_MODEL } from "@/lib/endpoints"
+import { ABASCAL_PROMPT } from "@/lib/personality"
 
 type Message = { role: "user" | "assistant"; content: string }
 type Provider = "ollama" | "openai" | "mistral"
@@ -22,7 +23,28 @@ const OTHER: Record<Debater, Debater> = { ollama: "openai", openai: "ollama" }
 const CARD_SHADOW = "shadow-[6px_6px_12px_#a3b1c6,-6px_-6px_12px_#ffffff]"
 const BUTTON = `rounded-xl px-4 py-2 text-sm font-medium text-gray-700 ${CARD_SHADOW} active:shadow-[inset_4px_4px_8px_#a3b1c6,inset_-4px_-4px_8px_#ffffff]`
 
+// Ollama is called from the browser so it reaches the visitor's own localhost, not Vercel's
+async function askOllama(messages: Message[]) {
+  try {
+    const res = await fetch(ENDPOINTS.ollama.chat, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: OLLAMA_MODEL,
+        messages: [{ role: "system", content: ABASCAL_PROMPT }, ...messages],
+        stream: false,
+      }),
+    })
+    if (!res.ok) return `Error: ${await res.text()}`
+    const data = await res.json()
+    return (data.message.content as string).trim()
+  } catch {
+    return "Error: no se pudo conectar con Ollama en http://localhost:11434 (¿está arrancado con OLLAMA_ORIGINS configurado?)"
+  }
+}
+
 async function ask(provider: Provider, messages: Message[]) {
+  if (provider === "ollama") return askOllama(messages)
   const res = await fetch(ENDPOINTS.api[provider], {
     method: "POST",
     headers: { "Content-Type": "application/json" },
