@@ -127,3 +127,46 @@
     @apply font-sans;
     }
 }
+/* Neumorphic surfaces: same base tone, relief only from light/dark shadows */
+@layer components {
+  .neu-page {
+    --neu-bg: #e0e5ec;
+    --neu-dark: #a3b1c6;
+    --neu-light: #ffffff;
+    background: var(--neu-bg);
+    color: #1f2937;
+  }
+  .neu-raised {
+    background: var(--neu-bg);
+    box-shadow: 8px 8px 16px var(--neu-dark), -8px -8px 16px var(--neu-light);
+  }
+  .neu-inset {
+    background: var(--neu-bg);
+    box-shadow: inset 5px 5px 10px var(--neu-dark), inset -5px -5px 10px var(--neu-light);
+  }
+  .neu-btn {
+    background: var(--neu-bg);
+    box-shadow: 5px 5px 10px var(--neu-dark), -5px -5px 10px var(--neu-light);
+    color: #1f2937;
+    transition: box-shadow 150ms, opacity 150ms;
+  }
+  .neu-btn:hover:not(:disabled) {
+    box-shadow: 3px 3px 6px var(--neu-dark), -3px -3px 6px var(--neu-light);
+  }
+  .neu-btn:active:not(:disabled),
+  .neu-btn[aria-pressed="true"] {
+    box-shadow: inset 4px 4px 8px var(--neu-dark), inset -4px -4px 8px var(--neu-light);
+  }
+  /* Disabled buttons go flat and faded so they never look pressable */
+  .neu-btn:disabled {
+    box-shadow: none;
+    color: #6b7280;
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  .neu-focus:focus-visible,
+  .neu-btn:focus-visible {
+    outline: 3px solid #2563eb;
+    outline-offset: 3px;
+  }
+}

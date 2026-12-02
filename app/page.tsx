@@ -1,223 +1,407 @@
 "use client"
 
 import { useEffect, useRef, useState } from "react"
-import { streamReply, type Message, type Provider } from "@/lib/stream-reply"
+import { AiAvatar, LOOKS } from "@/components/ai-avatar"
+import { stripExpression } from "@/lib/expression"
+import { synthesize } from "@/lib/moderator"
+import {
+  MAX_QUESTION,
+  NAMES,
+  PERSONALITIES,
+  ROLES,
+  ROUNDS,
+  type Debater,
+  type PersonalityId,
+  type Profiles,
+  type Speaker,
+  type Synthesis,
+  type Turn,
+} from "@/lib/debate"
 
-type Debater = "ollama" | "openai"
-type Mode = Provider | "debate"
-type Turn = { speaker: Debater; content: string }
+type Status = "idle" | "debating" | "synthesizing" | "done" | "error"
+type Failure = { stage: "debate" | "synthesis"; message: string }
+type Item = { speaker: Speaker; personality?: PersonalityId; content?: string; synthesis?: Synthesis }
+type Filter = "all" | Speaker
 
-const MODES: { id: Mode; label: string }[] = [
-  { id: "ollama", label: "Abascal · Ollama" },
-  { id: "openai", label: "Sánchez · OpenAI" },
-  { id: "mistral", label: "Moderador · Mistral" },
-  { id: "debate", label: "Debate" },
+const PLAY_MS = 4000
+const TOTAL_TURNS = ROUNDS * 2 + 1
+const DEBATERS: Debater[] = ["openai", "mistral"]
+const FILTERS: { id: Filter; label: string }[] = [
+  { id: "all", label: "Todos" },
+  { id: "openai", label: NAMES.openai },
+  { id: "mistral", label: NAMES.mistral },
+  { id: "ollama", label: `${NAMES.ollama} (síntesis)` },
 ]
 
-const NAMES: Record<Debater, string> = { ollama: "Abascal", openai: "Sánchez" }
-const OTHER: Record<Debater, Debater> = { ollama: "openai", openai: "ollama" }
-
-const CARD_SHADOW = "shadow-[6px_6px_12px_#a3b1c6,-6px_-6px_12px_#ffffff]"
-const BUTTON = `rounded-xl px-4 py-2 text-sm font-medium text-gray-700 ${CARD_SHADOW} active:shadow-[inset_4px_4px_8px_#a3b1c6,inset_-4px_-4px_8px_#ffffff]`
-
-// Streams the reply, calling onText with the text so far; errors become the reply text
-async function ask(provider: Provider, messages: Message[], onText: (text: string) => void) {
-  let text = ""
-  try {
-    for await (const chunk of streamReply(provider, messages)) {
-      text += chunk
-      onText(text)
-    }
-  } catch (err) {
-    text = `Error: ${err instanceof Error ? err.message : String(err)}`
-    onText(text)
+// Reads the NDJSON stream from /api/debate, reporting each turn as it arrives
+async function fetchDebate(question: string, profiles: Profiles, signal: AbortSignal, onTurn: (t: Turn) => void) {
+  const res = await fetch("/api/debate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ question, profiles }),
+    signal,
+  })
+  if (!res.ok || !res.body) {
+    const data = await res.json().catch(() => null)
+    throw new Error(data?.error ?? `El servidor respondió ${res.status}`)
   }
-  return text.trim()
-}
-
-// Each speaker sees its own turns as "assistant" and the rival's as "user"
-function debateHistory(speaker: Debater, topic: string, turns: Turn[]): Message[] {
-  return [
-    {
-      role: "user",
-      content: `Estás en un debate televisado contra ${NAMES[OTHER[speaker]]}. Tema: "${topic}". Responde a tu rival directamente, en una sola intervención breve.`,
-    },
-    ...turns.map((t): Message => ({
-      role: t.speaker === speaker ? "assistant" : "user",
-      content: t.speaker === speaker ? t.content : `${NAMES[t.speaker]}: ${t.content}`,
-    })),
-  ]
+  const turns: Turn[] = []
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ""
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buffer += value
+    const lines = buffer.split("\n")
+    buffer = lines.pop() ?? ""
+    for (const line of lines) {
+      if (!line.trim()) continue
+      const data = JSON.parse(line)
+      if (data.error) throw new Error(data.error)
+      if (data.turn) {
+        turns.push(data.turn)
+        onTurn(data.turn)
+      }
+    }
+  }
+  if (turns.length < ROUNDS * 2) throw new Error("El debate se interrumpió antes de terminar")
+  return turns
 }
 
 export default function Page() {
-  const [mode, setMode] = useState<Mode>("ollama")
-  const [messages, setMessages] = useState<Message[]>([])
-  const [input, setInput] = useState("")
-  const [loading, setLoading] = useState(false)
+  const [question, setQuestion] = useState("")
+  const [profiles, setProfiles] = useState<Profiles>({ openai: "analitica", mistral: "esceptica" })
 
-  const [topic, setTopic] = useState("")
+  // The request being shown, kept so a retry repeats it exactly
+  const [run, setRun] = useState<{ question: string; profiles: Profiles } | null>(null)
   const [turns, setTurns] = useState<Turn[]>([])
-  const [pending, setPending] = useState<Turn | null>(null)
-  const scrollRef = useRef<HTMLDivElement>(null)
+  const [synthesis, setSynthesis] = useState<Synthesis | null>(null)
+  const [status, setStatus] = useState<Status>("idle")
+  const [failure, setFailure] = useState<Failure | null>(null)
+  const [touched, setTouched] = useState(false)
+
+  const [index, setIndex] = useState(0)
+  const [filter, setFilter] = useState<Filter>("all")
+  const [playing, setPlaying] = useState(false)
+  const abortRef = useRef<AbortController | null>(null)
+
+  const busy = status === "debating" || status === "synthesizing"
+  const empty = !question.trim()
+
+  const items: Item[] = [...turns, ...(synthesis ? [{ speaker: "ollama" as const, synthesis }] : [])]
+  const visible = filter === "all" ? items : items.filter((i) => i.speaker === filter)
+  const pos = Math.max(0, Math.min(index, visible.length - 1))
+  const current = visible[pos]
+  const hasNext = pos < visible.length - 1
+  // While generating, more turns are coming, so playback may wait for them
+  const canPlay = hasNext || busy
 
   useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" })
-  }, [messages, turns, pending, loading])
+    if (!playing) return
+    const id = setTimeout(() => {
+      if (hasNext) {
+        setIndex(pos + 1)
+        if (pos + 1 >= visible.length - 1 && !busy) setPlaying(false)
+      } else if (!busy) setPlaying(false)
+    }, PLAY_MS)
+    return () => clearTimeout(id)
+  }, [playing, pos, hasNext, visible.length, busy])
 
-  async function handleSubmit(e: React.SyntheticEvent<HTMLFormElement>) {
-    e.preventDefault()
-    const text = input.trim()
-    if (!text || loading) return
-    setInput("")
+  useEffect(() => () => abortRef.current?.abort(), [])
 
-    if (mode === "debate") {
-      setTopic(text)
-      setTurns([])
-      setPending(null)
-      await generate("ollama", text, [])
+  async function moderate(q: string, debateTurns: Turn[], signal: AbortSignal) {
+    setStatus("synthesizing")
+    setFailure(null)
+    try {
+      setSynthesis(await synthesize(q, debateTurns, signal))
+      setStatus("done")
+    } catch (err) {
+      if (signal.aborted) return
+      setFailure({ stage: "synthesis", message: err instanceof Error ? err.message : String(err) })
+      setStatus("error")
+    }
+  }
+
+  async function start(q: string, p: Profiles) {
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+
+    setRun({ question: q, profiles: p })
+    setTurns([])
+    setSynthesis(null)
+    setFailure(null)
+    setIndex(0)
+    setFilter("all")
+    setPlaying(false)
+    setStatus("debating")
+
+    let debateTurns: Turn[]
+    try {
+      debateTurns = await fetchDebate(q, p, controller.signal, (t) => setTurns((prev) => [...prev, t]))
+    } catch (err) {
+      if (controller.signal.aborted) return
+      setFailure({ stage: "debate", message: err instanceof Error ? err.message : String(err) })
+      setStatus("error")
       return
     }
-
-    const next: Message[] = [...messages, { role: "user", content: text }]
-    setMessages(next)
-    setLoading(true)
-    try {
-      const content = await ask(mode, next, (text) => setMessages([...next, { role: "assistant", content: text }]))
-      setMessages([...next, { role: "assistant", content }])
-    } finally {
-      setLoading(false)
-    }
+    await moderate(q, debateTurns, controller.signal)
   }
 
-  async function generate(speaker: Debater, debateTopic: string, history: Turn[]) {
-    setLoading(true)
-    try {
-      const content = await ask(speaker, debateHistory(speaker, debateTopic, history), (text) =>
-        setPending({ speaker, content: text })
-      )
-      setPending({ speaker, content })
-    } finally {
-      setLoading(false)
-    }
+  function handleSubmit(e: React.SyntheticEvent<HTMLFormElement>) {
+    e.preventDefault()
+    setTouched(true)
+    if (empty || busy) return
+    start(question.trim(), profiles)
   }
 
-  function approve() {
-    if (!pending) return
-    const next = [...turns, pending]
-    setTurns(next)
-    setPending(null)
-    generate(OTHER[pending.speaker], topic, next)
+  function retry() {
+    if (!run || !failure) return
+    if (failure.stage === "synthesis") {
+      const controller = new AbortController()
+      abortRef.current = controller
+      moderate(run.question, turns, controller.signal)
+    } else start(run.question, run.profiles)
   }
 
-  function regenerate() {
-    if (!pending) return
-    const speaker = pending.speaker
-    setPending(null)
-    generate(speaker, topic, turns)
-  }
-
-  function changeMode(m: Mode) {
-    if (m === mode) return
-    setMode(m)
-    setMessages([])
-    setTopic("")
-    setTurns([])
-    setPending(null)
+  function changeFilter(f: Filter) {
+    setFilter(f)
+    setIndex(0)
+    setPlaying(false)
   }
 
   return (
-    <div className="flex h-screen w-screen items-center justify-center bg-[#e0e5ec]">
-      <div className="flex h-[80vh] w-[90vw] max-w-2xl flex-col gap-4 rounded-3xl bg-[#e0e5ec] p-6 shadow-[12px_12px_24px_#a3b1c6,-12px_-12px_24px_#ffffff]">
-        <div className="flex gap-2 rounded-2xl p-1.5 shadow-[inset_4px_4px_8px_#a3b1c6,inset_-4px_-4px_8px_#ffffff]">
-          {MODES.map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              disabled={loading}
-              onClick={() => changeMode(m.id)}
-              className={`flex-1 rounded-xl px-4 py-2 text-sm font-medium transition-all ${
-                mode === m.id
-                  ? "text-gray-800 shadow-[4px_4px_8px_#a3b1c6,-4px_-4px_8px_#ffffff]"
-                  : "text-gray-400 hover:text-gray-600"
-              }`}
-            >
-              {m.label}
-            </button>
-          ))}
-        </div>
+    <main className="neu-page min-h-screen px-4 py-8 sm:py-12">
+      <div className="neu-raised mx-auto flex w-full max-w-3xl flex-col gap-6 rounded-3xl p-4 sm:p-8">
+        <header className="flex flex-wrap items-center gap-3">
+          <div className="flex -space-x-2">
+            {(["openai", "mistral", "ollama"] as const).map((s) => (
+              <AiAvatar key={s} provider={s} size={36} />
+            ))}
+          </div>
+          <div>
+            <h1 className="text-xl font-bold text-gray-800 sm:text-2xl">Debate de IA</h1>
+            <p className="text-sm text-gray-600">OpenAI y Mistral debaten · DeepSeek (Ollama) modera</p>
+          </div>
+        </header>
 
-        <div ref={scrollRef} className="flex flex-1 flex-col gap-3 overflow-y-auto p-2">
-          {mode !== "debate" &&
-            messages.map((m, i) => (
-              <div
-                key={i}
-                className={`max-w-[80%] whitespace-pre-wrap rounded-2xl px-4 py-3 text-gray-700 ${CARD_SHADOW} ${
-                  m.role === "user" ? "self-end" : "self-start"
-                }`}
-              >
-                {m.content}
+        {/* 1. Configuración */}
+        <form onSubmit={handleSubmit} className="neu-inset flex flex-col gap-5 rounded-2xl p-4 sm:p-5" aria-label="Configuración del debate">
+          <div className="flex flex-col gap-2">
+            <label htmlFor="question" className="text-sm font-semibold text-gray-700">
+              Pregunta del debate
+            </label>
+            <textarea
+              id="question"
+              rows={2}
+              maxLength={MAX_QUESTION}
+              value={question}
+              onChange={(e) => setQuestion(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault()
+                  e.currentTarget.form?.requestSubmit()
+                }
+              }}
+              aria-invalid={touched && empty}
+              aria-describedby="question-hint"
+              placeholder="¿Debería prohibirse el uso de IA en las pruebas prácticas de programación?"
+              className="neu-raised neu-focus resize-none rounded-xl px-4 py-3 text-gray-800 placeholder:text-gray-500"
+            />
+            <p id="question-hint" className={`text-xs ${touched && empty ? "font-semibold text-red-700" : "text-gray-600"}`}>
+              {touched && empty ? "Escribe una pregunta para empezar." : "Intro para lanzar el debate · Mayús+Intro para salto de línea"}
+            </p>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            {DEBATERS.map((d) => (
+              <div key={d} className="flex flex-col gap-2">
+                <label htmlFor={`profile-${d}`} className="flex items-center gap-2 text-sm font-semibold text-gray-700">
+                  <span className="size-3 rounded-full" style={{ background: LOOKS[d].color }} aria-hidden="true" />
+                  Personalidad de {NAMES[d]}
+                </label>
+                <select
+                  id={`profile-${d}`}
+                  value={profiles[d]}
+                  disabled={busy}
+                  onChange={(e) => setProfiles({ ...profiles, [d]: e.target.value as PersonalityId })}
+                  aria-describedby={`profile-${d}-desc`}
+                  className="neu-btn neu-focus rounded-xl px-3 py-2.5 text-sm font-medium"
+                >
+                  {Object.entries(PERSONALITIES).map(([id, p]) => (
+                    <option key={id} value={id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+                <p id={`profile-${d}-desc`} className="min-h-10 text-sm text-gray-700">
+                  {PERSONALITIES[profiles[d]].description}
+                </p>
               </div>
             ))}
+          </div>
 
-          {mode === "debate" && (
-            <>
-              {topic ? (
-                <div className="self-center text-sm text-gray-500">Tema: {topic}</div>
-              ) : (
-                <div className="self-center text-sm text-gray-400">Escribe un tema para que empiece el debate</div>
-              )}
-              {turns.map((t, i) => (
-                <div
-                  key={i}
-                  className={`max-w-[80%] whitespace-pre-wrap rounded-2xl px-4 py-3 text-gray-700 ${CARD_SHADOW} ${
-                    t.speaker === "ollama" ? "self-start" : "self-end"
-                  }`}
-                >
-                  <div className="mb-1 text-xs font-semibold text-gray-500">{NAMES[t.speaker]}</div>
-                  {t.content}
-                </div>
-              ))}
-              {pending && (
-                <div
-                  className={`flex max-w-[80%] flex-col gap-3 rounded-2xl border-2 border-dashed border-gray-300 px-4 py-3 text-gray-700 ${
-                    pending.speaker === "ollama" ? "self-start" : "self-end"
-                  }`}
-                >
-                  <div className="text-xs font-semibold text-gray-500">
-                    {NAMES[pending.speaker]} · pendiente de aprobación
-                  </div>
-                  <div className="whitespace-pre-wrap">{pending.content}</div>
-                  <div className={`flex gap-2 ${loading ? "hidden" : ""}`}>
-                    <button type="button" onClick={approve} className={BUTTON}>
-                      Enviar a {NAMES[OTHER[pending.speaker]]}
-                    </button>
-                    <button type="button" onClick={regenerate} className={BUTTON}>
-                      Regenerar
-                    </button>
-                  </div>
-                </div>
-              )}
-            </>
+          <button
+            type="submit"
+            disabled={busy || empty}
+            className="neu-btn self-stretch rounded-xl px-6 py-3 font-semibold sm:self-end"
+          >
+            {busy ? "Debatiendo…" : run ? "Nuevo debate" : "Iniciar debate"}
+          </button>
+        </form>
+
+        {/* 2. Estado: carga y error */}
+        <div role="status" aria-live="polite" className="empty:hidden">
+          {status === "debating" && (
+            <p className="flex items-center gap-3 text-sm text-gray-700">
+              <AiAvatar provider={DEBATERS[turns.length % 2]} busy size={32} />
+              {NAMES[DEBATERS[turns.length % 2]]} está preparando la intervención {turns.length + 1} de {ROUNDS * 2}…
+            </p>
           )}
-
-          {loading && !pending && messages.at(-1)?.role !== "assistant" && (
-            <div className="self-start px-4 py-3 text-gray-400">
-              {mode === "debate" ? `${NAMES[(turns.length % 2 ? "openai" : "ollama")]} está pensando...` : "Pensando..."}
-            </div>
+          {status === "synthesizing" && (
+            <p className="flex items-center gap-3 text-sm text-gray-700">
+              <AiAvatar provider="ollama" busy size={32} />
+              DeepSeek está preparando la conclusión. Ya puedes recorrer las intervenciones.
+            </p>
           )}
         </div>
+        {failure && (
+          <div role="alert" className="neu-inset flex flex-col gap-3 rounded-2xl border-l-4 border-red-700 p-4">
+            <p className="font-semibold text-red-800">
+              {failure.stage === "debate" ? "No se pudo completar el debate" : "No se pudo generar la síntesis"}
+            </p>
+            <p className="whitespace-pre-wrap text-sm text-gray-800">{failure.message}</p>
+            <button type="button" onClick={retry} className="neu-btn self-start rounded-xl px-4 py-2 text-sm font-semibold">
+              Reintentar {failure.stage === "synthesis" ? "la síntesis" : "el debate"}
+            </button>
+          </div>
+        )}
 
-        <form onSubmit={handleSubmit}>
-          <input
-            type="text"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            disabled={loading}
-            placeholder={mode === "debate" ? "Tema del debate..." : "Escribe un mensaje..."}
-            className="w-full rounded-2xl bg-[#e0e5ec] px-5 py-4 text-gray-700 placeholder:text-gray-400 shadow-[inset_6px_6px_12px_#a3b1c6,inset_-6px_-6px_12px_#ffffff] outline-none"
-          />
-        </form>
+        {/* 3. Recorrido del debate */}
+        {run && items.length > 0 && (
+          <section aria-label="Intervenciones" className="flex flex-col gap-4">
+            <p className="text-sm text-gray-700">
+              <span className="font-semibold">Pregunta:</span> {run.question}
+            </p>
+
+            <div role="group" aria-label="Filtrar por participante" className="flex flex-wrap gap-2">
+              {FILTERS.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  aria-pressed={filter === f.id}
+                  onClick={() => changeFilter(f.id)}
+                  className="neu-btn rounded-full px-3 py-1.5 text-sm font-medium"
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            {current ? (
+              <TurnCard key={`${filter}-${pos}`} item={current} />
+            ) : (
+              <p className="neu-inset rounded-2xl p-5 text-sm text-gray-700">
+                {filter === "ollama" ? "La síntesis aún no está lista." : "Este participante aún no ha intervenido."}
+              </p>
+            )}
+
+            <nav aria-label="Navegación por turnos" className="flex flex-wrap items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => setIndex(pos - 1)}
+                disabled={pos === 0}
+                className="neu-btn rounded-xl px-4 py-2 text-sm font-semibold"
+              >
+                ← Anterior
+              </button>
+              <p aria-live="polite" className="order-first w-full text-center text-sm font-semibold text-gray-800 sm:order-none sm:w-auto">
+                Turno {visible.length ? pos + 1 : 0} de {filter === "all" ? TOTAL_TURNS : visible.length}
+              </p>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPlaying(!playing)}
+                  disabled={!playing && !canPlay}
+                  aria-pressed={playing}
+                  className="neu-btn rounded-xl px-4 py-2 text-sm font-semibold"
+                >
+                  {playing ? "❚❚ Pausar" : "▶ Reproducir"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIndex(pos + 1)}
+                  disabled={!hasNext}
+                  className="neu-btn rounded-xl px-4 py-2 text-sm font-semibold"
+                >
+                  Siguiente →
+                </button>
+              </div>
+            </nav>
+          </section>
+        )}
       </div>
+    </main>
+  )
+}
+
+function TurnCard({ item }: { item: Item }) {
+  const look = LOOKS[item.speaker]
+  const header = (
+    <div className="flex items-center gap-3">
+      <AiAvatar provider={item.speaker} reply={item.content} size={44} />
+      <div>
+        <p className="font-semibold text-gray-800">{NAMES[item.speaker]}</p>
+        <p className="text-xs text-gray-700">
+          {ROLES[item.speaker]}
+          {item.personality && <> · Personalidad {PERSONALITIES[item.personality].label.toLowerCase()}</>}
+        </p>
+      </div>
+    </div>
+  )
+
+  if (item.synthesis) {
+    const s = item.synthesis
+    return (
+      <article
+        className="neu-inset flex flex-col gap-4 rounded-2xl border-2 p-5"
+        style={{ borderColor: look.color }}
+        aria-label="Síntesis de la moderadora"
+      >
+        {header}
+        <h2 className="text-lg font-bold" style={{ color: look.color }}>
+          Conclusión de la moderadora
+        </h2>
+        <SynthesisList title="Acuerdos" points={s.agreements} />
+        <SynthesisList title="Desacuerdos" points={s.disagreements} />
+        {s.openQuestion && (
+          <div>
+            <h3 className="mb-1 text-sm font-bold uppercase tracking-wide text-gray-700">Cuestión abierta</h3>
+            <p className="text-gray-800 italic">{s.openQuestion}</p>
+          </div>
+        )}
+      </article>
+    )
+  }
+
+  return (
+    <article className="neu-raised flex flex-col gap-3 rounded-2xl border-l-4 p-5" style={{ borderColor: look.color }}>
+      {header}
+      <p className="whitespace-pre-wrap leading-relaxed text-gray-800">{stripExpression(item.content ?? "")}</p>
+    </article>
+  )
+}
+
+function SynthesisList({ title, points }: { title: string; points: string[] }) {
+  if (!points.length) return null
+  return (
+    <div>
+      <h3 className="mb-1 text-sm font-bold uppercase tracking-wide text-gray-700">{title}</h3>
+      <ul className="list-disc space-y-1 pl-5 text-gray-800">
+        {points.map((p, i) => (
+          <li key={i}>{p}</li>
+        ))}
+      </ul>
     </div>
   )
 }
