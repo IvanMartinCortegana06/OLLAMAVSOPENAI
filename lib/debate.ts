@@ -1,3 +1,5 @@
+import type { Expression } from "@/lib/expression"
+
 // Shared by the browser and /api/debate: who takes part and how they can argue
 export type Debater = "openai" | "mistral"
 export type Speaker = Debater | "ollama"
@@ -27,5 +29,12 @@ export function isPersonality(id: unknown): id is PersonalityId {
 export const ROUNDS = 2
 export const MAX_QUESTION = 300
 
-export type Turn = { speaker: Debater; personality: PersonalityId; content: string }
-export type Synthesis = { agreements: string[]; disagreements: string[]; openQuestion: string }
+// Shape the interface receives: the model writes texto and expresion, the server adds modelo and personalidad
+export type Turn = { modelo: Debater; personalidad: PersonalityId; texto: string; expresion: Expression }
+export type Synthesis = {
+  modelo: "ollama"
+  agreements: string[]
+  disagreements: string[]
+  openQuestion: string
+  expresion: Expression
+}

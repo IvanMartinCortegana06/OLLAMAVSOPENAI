@@ -34,7 +34,8 @@ export async function chat(provider: Debater, messages: ChatMessage[], signal?: 
     res = await fetch(p.url, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${p.key}` },
-      body: JSON.stringify({ model: p.model, messages }),
+      // Both APIs support JSON mode, so the reply always parses into {texto, expresion}
+      body: JSON.stringify({ model: p.model, messages, response_format: { type: "json_object" } }),
       signal,
     })
   } catch (err) {

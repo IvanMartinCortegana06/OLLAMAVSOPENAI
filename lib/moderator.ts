@@ -1,43 +1,53 @@
-import { stripExpression } from "@/lib/expression"
+import { EXPRESSION_RULE, parseReply } from "@/lib/expression"
+import { ENDPOINTS, OLLAMA_MODEL, OLLAMA_URL } from "@/lib/endpoints"
 import { NAMES, PERSONALITIES, type Synthesis, type Turn } from "@/lib/debate"
 
-// NEXT_PUBLIC_ vars are inlined into the client bundle, so the browser can read them
-export const OLLAMA_URL = process.env.NEXT_PUBLIC_OLLAMA_URL || "http://localhost:11434"
-export const OLLAMA_MODEL = process.env.NEXT_PUBLIC_OLLAMA_MODEL || "deepseek-r1:8b"
+// Server only. Locally OLLAMA_URL is your own Ollama; on Vercel point it at https://ollama.com with OLLAMA_API_KEY
+const OLLAMA_API_KEY = process.env.OLLAMA_API_KEY
 
 const OLLAMA_HELP = `No se pudo conectar con Ollama en ${OLLAMA_URL}. Revisa que:
-1. Ollama está arrancado (cierra la app de la barra de menús y usa la terminal).
-2. Lo arrancaste con permiso para esta web: OLLAMA_ORIGINS="${typeof window === "undefined" ? "<url de la web>" : window.location.origin}" ollama serve
-3. Tienes el modelo descargado: ollama pull ${OLLAMA_MODEL}
-4. Usas Chrome o Firefox (Safari bloquea llamadas a localhost desde https).`
+1. En local: Ollama está arrancado (ollama serve) y tienes el modelo (ollama pull ${OLLAMA_MODEL}).
+2. En Vercel: OLLAMA_URL=https://ollama.com, OLLAMA_API_KEY y un modelo cloud en OLLAMA_MODEL.`
 
 const SYSTEM = `Eres DeepSeek, la moderadora neutral de un debate. Lee las intervenciones y redacta la conclusión en español.
+Sé fiel a lo que se dijo, no tomes partido y usa frases breves.
+${EXPRESSION_RULE}
+En "texto" pon a su vez un objeto JSON con:
 - agreements: 1 a 3 puntos en los que ambos participantes coinciden.
 - disagreements: 1 a 3 puntos en los que discrepan.
 - openQuestion: una cuestión que haya quedado abierta, formulada como pregunta.
-Sé fiel a lo que se dijo, no tomes partido y usa frases breves.`
+Como moderadora, la expresión resume el tono del debate: por ejemplo affirm si hubo consenso, ponder si quedó equilibrado o dizzy si fue caótico.`
 
 const SCHEMA = {
   type: "object",
   properties: {
-    agreements: { type: "array", items: { type: "string" } },
-    disagreements: { type: "array", items: { type: "string" } },
-    openQuestion: { type: "string" },
+    texto: {
+      type: "object",
+      properties: {
+        agreements: { type: "array", items: { type: "string" } },
+        disagreements: { type: "array", items: { type: "string" } },
+        openQuestion: { type: "string" },
+      },
+      required: ["agreements", "disagreements", "openQuestion"],
+    },
+    expresion: { type: "string" },
   },
-  required: ["agreements", "disagreements", "openQuestion"],
+  required: ["texto", "expresion"],
 }
 
-// Called from the browser so "localhost" is the visitor's machine, not the server
 export async function synthesize(question: string, turns: Turn[], signal?: AbortSignal): Promise<Synthesis> {
   const transcript = turns
-    .map((t) => `${NAMES[t.speaker]} (${PERSONALITIES[t.personality].label}): ${stripExpression(t.content)}`)
+    .map((t) => `${NAMES[t.modelo]} (${PERSONALITIES[t.personalidad].label}): ${t.texto}`)
     .join("\n\n")
 
   let res: Response
   try {
-    res = await fetch(`${OLLAMA_URL}/api/chat`, {
+    res = await fetch(ENDPOINTS.ollama.chat, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(OLLAMA_API_KEY && { Authorization: `Bearer ${OLLAMA_API_KEY}` }),
+      },
       body: JSON.stringify({
         model: OLLAMA_MODEL,
         messages: [
@@ -58,24 +68,29 @@ export async function synthesize(question: string, turns: Turn[], signal?: Abort
     const detail = await res.text()
     throw new Error(
       res.status === 404
-        ? `Ollama no encuentra el modelo: ejecuta ollama pull ${OLLAMA_MODEL}`
-        : `Ollama respondió ${res.status}: ${detail || OLLAMA_HELP}`
+        ? `Ollama no encuentra el modelo ${OLLAMA_MODEL}`
+        : `Ollama respondió ${res.status}: ${detail.slice(0, 200) || OLLAMA_HELP}`
     )
   }
 
   const data = await res.json()
   const raw = String(data.message?.content ?? "").replace(/<think>[\s\S]*?<\/think>/g, "")
-  let parsed: Partial<Synthesis>
+  // The expression is validated like the debaters'; the conclusion itself is nested under texto
+  const { expresion } = parseReply(raw)
+  let parsed: { texto?: Partial<Synthesis> } & Partial<Synthesis>
   try {
     parsed = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1))
   } catch {
     throw new Error("DeepSeek no devolvió una síntesis válida")
   }
+  const body = typeof parsed.texto === "object" && parsed.texto ? parsed.texto : parsed
   const list = (v: unknown) => (Array.isArray(v) ? v.map(String).filter(Boolean) : [])
-  const synthesis = {
-    agreements: list(parsed.agreements),
-    disagreements: list(parsed.disagreements),
-    openQuestion: String(parsed.openQuestion ?? "").trim(),
+  const synthesis: Synthesis = {
+    modelo: "ollama",
+    agreements: list(body.agreements),
+    disagreements: list(body.disagreements),
+    openQuestion: String(body.openQuestion ?? "").trim(),
+    expresion,
   }
   if (!synthesis.openQuestion && !synthesis.agreements.length && !synthesis.disagreements.length)
     throw new Error("DeepSeek devolvió una síntesis vacía")

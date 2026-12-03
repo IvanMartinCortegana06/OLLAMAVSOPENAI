@@ -1,5 +1,5 @@
 import { chat, missingKeys, type ChatMessage } from "@/lib/llm"
-import { EXPRESSION_RULE, stripExpression } from "@/lib/expression"
+import { EXPRESSION_RULE, parseReply } from "@/lib/expression"
 import {
   isPersonality,
   MAX_QUESTION,
@@ -12,13 +12,17 @@ import {
   type Turn,
 } from "@/lib/debate"
 
+// Four model calls in a row; the default function limit could cut the stream
+export const maxDuration = 300
+
 function systemPrompt(question: string, speaker: Debater, personality: PersonalityId) {
   const rival = NAMES[speaker === "openai" ? "mistral" : "openai"]
   const p = PERSONALITIES[personality]
   return `Participas en un debate contra ${rival} sobre la pregunta: "${question}".
 Tu personalidad es ${p.label}: ${p.description}
 Argumenta siempre con ese estilo, de forma que se note.
-- Responde en español, en un solo párrafo de 60 a 110 palabras.
+- Escribe en español, en un solo párrafo de 60 a 110 palabras.
+- Elige la expresión según lo que dices en ESTA intervención, no según tu personalidad: por ejemplo, una personalidad escéptica usa wary al poner en duda una afirmación y affirm cuando el rival aporta una evidencia convincente.
 - Si ya ha hablado tu rival, responde a lo que ha dicho antes de añadir tu argumento.
 - No te presentes ni repitas la pregunta.
 ${EXPRESSION_RULE}`
@@ -29,8 +33,8 @@ function history(question: string, speaker: Debater, turns: Turn[]): ChatMessage
   const opening = turns.length ? "" : " Abres tú el debate: nadie ha hablado aún, así que expón tu postura inicial."
   const messages: ChatMessage[] = [{ role: "user", content: `Pregunta del debate: "${question}".${opening}` }]
   for (const t of turns) {
-    const own = t.speaker === speaker
-    const content = own ? t.content : `${NAMES[t.speaker]}: ${stripExpression(t.content)}`
+    const own = t.modelo === speaker
+    const content = own ? JSON.stringify({ texto: t.texto, expresion: t.expresion }) : `${NAMES[t.modelo]}: ${t.texto}`
     const last = messages.at(-1)!
     if (last.role === (own ? "assistant" : "user")) last.content += `\n\n${content}`
     else messages.push({ role: own ? "assistant" : "user", content })
@@ -63,12 +67,13 @@ export async function POST(request: Request) {
         for (let i = 0; i < ROUNDS * 2; i++) {
           const speaker: Debater = i % 2 ? "mistral" : "openai"
           const personality = chosen[speaker]
-          const content = await chat(
+          const raw = await chat(
             speaker,
             [{ role: "system", content: systemPrompt(question, speaker, personality) }, ...history(question, speaker, turns)],
             request.signal
           )
-          const turn = { speaker, personality, content }
+          // The server knows who spoke and with which personality; the model only supplies texto and expresion
+          const turn: Turn = { modelo: speaker, personalidad: personality, ...parseReply(raw) }
           turns.push(turn)
           send({ turn })
         }

@@ -164,6 +164,48 @@
     opacity: 0.55;
     cursor: not-allowed;
   }
+  /* Background: faint colour blobs drifting under a heavy blur, kept pale so the card stays the focus */
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .backdrop span {
+    position: absolute;
+    width: 55vmax;
+    height: 55vmax;
+    border-radius: 50%;
+    filter: blur(90px);
+    opacity: 0.22;
+    animation: drift 28s ease-in-out infinite alternate;
+  }
+  .backdrop span:nth-child(1) {
+    top: -20vmax;
+    left: -15vmax;
+  }
+  .backdrop span:nth-child(2) {
+    top: 30vh;
+    right: -25vmax;
+    animation-duration: 34s;
+    animation-delay: -10s;
+  }
+  .backdrop span:nth-child(3) {
+    bottom: -30vmax;
+    left: 10vw;
+    animation-duration: 40s;
+    animation-delay: -20s;
+  }
+  @keyframes drift {
+    to {
+      transform: translate(12vw, 8vh) scale(1.15);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .backdrop span {
+      animation: none;
+    }
+  }
   .neu-focus:focus-visible,
   .neu-btn:focus-visible {
     outline: 3px solid #2563eb;
